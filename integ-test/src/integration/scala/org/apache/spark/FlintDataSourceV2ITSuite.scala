@@ -154,6 +154,52 @@ class FlintDataSourceV2ITSuite
     }
   }
 
+  test("push text equality only when every index can apply it") {
+    val wideIndex = "text-keyword-limits-a"
+    val narrowIndex = "text-keyword-limits-b"
+    def mappings(limit: Int): String =
+      s"""{
+         |  "properties": {
+         |    "id": { "type": "integer" },
+         |    "city": {
+         |      "type": "text",
+         |      "fields": {
+         |        "raw": { "type": "keyword", "ignore_above": $limit }
+         |      }
+         |    }
+         |  }
+         |}""".stripMargin
+
+    withIndexName(wideIndex, narrowIndex) {
+      index(
+        wideIndex,
+        oneNodeSetting,
+        mappings(6),
+        Seq("""{"id":1,"city":"Berlin"}""", """{"id":3,"city":"BER"}"""))
+      index(
+        narrowIndex,
+        oneNodeSetting,
+        mappings(3),
+        Seq("""{"id":2,"city":"Berlin"}""", """{"id":4,"city":"BER"}"""))
+      val df = spark.read.format("flint").options(openSearchOptions).load("text-keyword-limits-*")
+
+      val aboveOneLimit = df.filter($"city" === "Berlin").select("id")
+      checkAnswer(aboveOneLimit, Seq(Row(1), Row(2)))
+      checkFiltersRemoved(aboveOneLimit, removed = false)
+      checkPushedInfo(aboveOneLimit, "PushedPredicates: [city IS NOT NULL]")
+
+      val withinBothLimits = df.filter($"city" === "BER").select("id")
+      checkAnswer(withinBothLimits, Seq(Row(3), Row(4)))
+      checkFiltersRemoved(withinBothLimits)
+      checkPushedInfo(withinBothLimits, "PushedPredicates: [city IS NOT NULL, city = 'BER']")
+
+      val disjunction = df.filter($"id" === 3 || $"city" === "Berlin").select("id")
+      checkAnswer(disjunction, Seq(Row(1), Row(2), Row(3)))
+      checkFiltersRemoved(disjunction, removed = false)
+      checkPushedInfo(disjunction, "PushedPredicates: []")
+    }
+  }
+
   test("write dataframe to flint") {
     val indexName = "t0004"
     val mappings =

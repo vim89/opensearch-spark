@@ -21,7 +21,9 @@ import org.apache.spark.unsafe.types.UTF8String
 /**
  * Todo. find the right package.
  */
-case class FlintQueryCompiler(schema: StructType) {
+case class FlintQueryCompiler(
+    schema: StructType,
+    indexSchemas: Seq[Option[StructType]] = Seq.empty) {
 
   /**
    * Using AND to concat predicates. Todo. If spark spark.sql.ansi.enabled = true, more expression
@@ -112,7 +114,8 @@ case class FlintQueryCompiler(schema: StructType) {
       for {
         field <- compileOpt(p.children()(0))
         literal = p.children()(1)
-        termField <- if (isTextField(field)) getKeywordSubfield(field, literal) else Some(field)
+        termField <-
+          if (isTextField(field)) keywordSubfieldForEquality(field, literal) else Some(field)
         value <- compileOpt(literal)
       } yield s"""{"term":{"$termField":{"value":$value}}}"""
     case ">" =>
@@ -210,11 +213,23 @@ case class FlintQueryCompiler(schema: StructType) {
     }
   }
 
-  /**
-   * Choose the keyword subfield only if its configured limit permits indexing the literal.
-   */
-  private def getKeywordSubfield(attribute: String, literal: Expression): Option[String] = {
-    schema.findNestedField(parseColumnPath(attribute)) match {
+  /** The reader sends the same term query to every index in the scan. */
+  private def keywordSubfieldForEquality(
+      attribute: String,
+      literal: Expression): Option[String] = {
+    val path = parseColumnPath(attribute)
+    eligibleKeywordSubfield(schema, path, literal).filter { field =>
+      indexSchemas.forall(_.exists { indexSchema =>
+        eligibleKeywordSubfield(indexSchema, path, literal).contains(field)
+      })
+    }
+  }
+
+  private def eligibleKeywordSubfield(
+      indexSchema: StructType,
+      path: Seq[String],
+      literal: Expression): Option[String] = {
+    indexSchema.findNestedField(path) match {
       case Some((parents, StructField(_, StringType, _, metadata))) =>
         metadata.keywordSubfield
           .filter { field =>

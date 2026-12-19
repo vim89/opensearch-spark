@@ -203,6 +203,24 @@ class FlintQueryCompilerSuite extends FlintSuite {
       compiler.compile(EqualTo("city", atLimit).toV2))
   }
 
+  test("text equality needs the same eligible keyword subfield in every index") {
+    val schema = FlintDataType.deserialize(boundedKeywordMapping)
+    val otherSubfield =
+      FlintDataType.deserialize(boundedKeywordMapping.replace("\"raw\"", "\"exact\""))
+    val otherFieldType = StructType(Seq(StructField("city", StringType)))
+    val equal = EqualTo("city", "BER")
+
+    val matching = FlintQueryCompiler(schema, Seq(Some(schema), Some(schema)))
+    assert(matching.compileOpt(equal.toV2).nonEmpty)
+
+    Seq(None, Some(otherSubfield), Some(otherFieldType), Some(StructType(Nil))).foreach {
+      otherIndex =>
+        val compiler = FlintQueryCompiler(schema, Seq(Some(schema), otherIndex))
+        assert(compiler.compileOpt(equal.toV2).isEmpty)
+        assert(compiler.compileOpt(Not(equal).toV2).isEmpty)
+    }
+  }
+
   test("apply the keyword subfield limit to text inside an object") {
     val schema = FlintDataType.deserialize("""{"properties":{"address":{"properties":{
         |  "city":{"type":"text","fields":{"raw":{"type":"keyword","ignore_above":3}}}
