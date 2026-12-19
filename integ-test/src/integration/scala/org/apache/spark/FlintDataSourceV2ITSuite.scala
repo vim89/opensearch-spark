@@ -7,8 +7,10 @@ package org.apache.spark
 
 import java.sql.{Date, Timestamp}
 
+import org.opensearch.action.index.IndexRequest
+import org.opensearch.action.support.WriteRequest.RefreshPolicy
 import org.opensearch.client.RequestOptions
-import org.opensearch.client.indices.PutMappingRequest
+import org.opensearch.client.indices.{GetIndexRequest, PutMappingRequest}
 import org.opensearch.common.xcontent.XContentType
 import org.opensearch.flint.OpenSearchSuite
 
@@ -114,8 +116,8 @@ class FlintDataSourceV2ITSuite
 
       val df3 =
         df.filter($"aInt" === 1 || $"aString" === "b").sort(asc("aInt"))
-      checkFiltersRemoved(df3)
-      checkPushedInfo(df3, "PushedPredicates: [(aInt = 1) OR (aString = 'b')]")
+      checkFiltersRemoved(df3, removed = false)
+      checkPushedInfo(df3, "PushedPredicates: []")
       checkAnswer(df3, Seq(Row(1, "a", "i am first"), Row(2, "b", "i am second")))
 
       val df4 = df.filter($"aInt" > 1 && $"aText".contains("second"))
@@ -178,6 +180,87 @@ class FlintDataSourceV2ITSuite
     }
   }
 
+  test("keep keyword filters in Spark after resetting ignore_above to its default") {
+    val indexName = "keyword-limit-reset"
+    def mappings(limit: Int): String =
+      s"""{
+         |  "properties": {
+         |    "id": { "type": "integer" },
+         |    "keyword_city": { "type": "keyword", "ignore_above": $limit },
+         |    "address": {
+         |      "properties": { "city": { "type": "keyword", "ignore_above": $limit } }
+         |    },
+         |    "city": {
+         |      "type": "text",
+         |      "fields": { "raw": { "type": "keyword", "ignore_above": $limit } }
+         |    }
+         |  }
+         |}""".stripMargin
+
+    withIndexName(indexName) {
+      index(
+        indexName,
+        oneNodeSetting,
+        mappings(3),
+        Seq(
+          """{"id":1,"city":"Berlin","keyword_city":"Berlin","address":{"city":"Berlin"}}""",
+          """{"id":3,"city":"BER","keyword_city":"BER"}""",
+          """{"id":4}"""))
+      openSearchClient
+        .indices()
+        .putMapping(
+          new PutMappingRequest(indexName).source(mappings(Int.MaxValue), XContentType.JSON),
+          RequestOptions.DEFAULT)
+      openSearchClient.index(
+        new IndexRequest(indexName)
+          .source(
+            """{"id":2,"city":"Berlin","keyword_city":"Berlin","address":{"city":"Berlin"}}""",
+            XContentType.JSON)
+          .setRefreshPolicy(RefreshPolicy.WAIT_UNTIL),
+        RequestOptions.DEFAULT)
+      val currentMapping =
+        openSearchClient.indices().get(new GetIndexRequest(indexName), RequestOptions.DEFAULT)
+      assert(
+        !currentMapping.getMappings.get(indexName).source().string().contains("ignore_above"))
+
+      val df = spark.read.format("flint").options(openSearchOptions).load(indexName)
+      Seq("city", "keyword_city").foreach { field =>
+        val filtered = df.filter(col(field) === "Berlin").select("id")
+        checkAnswer(filtered, Seq(Row(1), Row(2)))
+        checkFiltersRemoved(filtered, removed = false)
+      }
+
+      val nonNull = df.filter($"keyword_city".isNotNull).select("id")
+      checkAnswer(nonNull, Seq(Row(1), Row(2), Row(3)))
+      checkPushedInfo(nonNull, "PushedPredicates: []")
+
+      val isNull = df.filter($"keyword_city".isNull).select("id")
+      checkAnswer(isNull, Row(4))
+      checkPushedInfo(isNull, "PushedPredicates: []")
+
+      val objectNotNull = df.filter($"address".isNotNull).select("id")
+      checkAnswer(objectNotNull, Seq(Row(1), Row(2)))
+      checkPushedInfo(objectNotNull, "PushedPredicates: []")
+
+      val objectIsNull = df.filter($"address".isNull).select("id")
+      checkAnswer(objectIsNull, Seq(Row(3), Row(4)))
+      checkPushedInfo(objectIsNull, "PushedPredicates: []")
+
+      val membership = df.filter($"keyword_city".isin("Berlin", "other")).select("id")
+      checkAnswer(membership, Seq(Row(1), Row(2)))
+      checkPushedInfo(membership, "PushedPredicates: []")
+
+      val negated = df.filter(!($"keyword_city" === "Berlin")).select("id")
+      checkAnswer(negated, Row(3))
+      checkPushedInfo(negated, "PushedPredicates: []")
+
+      val conjunction = df.filter($"id" > 1 && $"keyword_city" === "Berlin").select("id")
+      checkAnswer(conjunction, Row(2))
+      checkFiltersRemoved(conjunction, removed = false)
+      checkPushedInfo(conjunction, "PushedPredicates: [id IS NOT NULL, id > 1]")
+    }
+  }
+
   test("keep equality on normalized keyword fields in Spark") {
     val indexName = "normalized-keyword-equality"
     val settings =
@@ -217,7 +300,7 @@ class FlintDataSourceV2ITSuite
     }
   }
 
-  test("push text equality only when every index can apply it") {
+  test("keep keyword equality in Spark across indices without indexing history") {
     val wideIndex = "text-keyword-limits-a"
     val narrowIndex = "text-keyword-limits-b"
     def mappings(limit: Int): String =
@@ -255,10 +338,10 @@ class FlintDataSourceV2ITSuite
       checkFiltersRemoved(aboveOneLimit, removed = false)
       checkPushedInfo(aboveOneLimit, "PushedPredicates: [city IS NOT NULL]")
 
-      val unrestricted = df.filter($"region" === "EU").select("id")
-      checkAnswer(unrestricted, Seq(Row(3), Row(4)))
-      checkFiltersRemoved(unrestricted)
-      checkPushedInfo(unrestricted, "PushedPredicates: [region IS NOT NULL, region = 'EU']")
+      val sameCurrentMapping = df.filter($"region" === "EU").select("id")
+      checkAnswer(sameCurrentMapping, Seq(Row(3), Row(4)))
+      checkFiltersRemoved(sameCurrentMapping, removed = false)
+      checkPushedInfo(sameCurrentMapping, "PushedPredicates: [region IS NOT NULL]")
 
       val disjunction = df.filter($"id" === 3 || $"city" === "Berlin").select("id")
       checkAnswer(disjunction, Seq(Row(1), Row(2), Row(3)))

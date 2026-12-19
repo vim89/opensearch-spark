@@ -14,7 +14,7 @@ import org.opensearch.flint.spark.udt.GeoPointUDT
 import org.opensearch.flint.spark.udt.IPAddressUDT
 
 import org.apache.spark.sql.catalyst.util.DateFormatter
-import org.apache.spark.sql.flint.datatype.FlintMetadataExtensions.{KEYWORD_TYPE, MetadataBuilderExtension, MetadataExtension, OS_TYPE_KEY}
+import org.apache.spark.sql.flint.datatype.FlintMetadataExtensions.{MetadataBuilderExtension, MetadataExtension, OS_TYPE_KEY}
 import org.apache.spark.sql.types._
 
 /**
@@ -83,12 +83,7 @@ object FlintDataType {
       case JString("boolean") => BooleanType
 
       // Keywords
-      case JString(KEYWORD_TYPE) =>
-        if (restrictKeywordEquality(fieldProperties)) {
-          metadataBuilder.withRestrictedKeywordEquality(mayOmitValues =
-            hasKeywordLimit(fieldProperties))
-        }
-        StringType
+      case JString("keyword") => StringType
 
       // Numbers
       case JString("long") => LongType
@@ -115,13 +110,6 @@ object FlintDataType {
             metadataBuilder.withMultiFields(fields.obj.map { case (name, props) =>
               (s"$fieldName.$name", (props \ "type").extract[String])
             }.toMap)
-            val restrictedSubfields = fields.obj.collect {
-              case (name, props)
-                  if (props \ "type") == JString(KEYWORD_TYPE) && restrictKeywordEquality(
-                    props) =>
-                s"$fieldName.$name"
-            }
-            metadataBuilder.withRestrictedKeywordSubfields(restrictedSubfields)
             StringType
           case _ => StringType
         }
@@ -150,13 +138,6 @@ object FlintDataType {
       case _ => true
     }
   }
-
-  // A normalizer changes equality and the current limit cannot prove how older values were indexed.
-  private def restrictKeywordEquality(properties: JValue): Boolean =
-    hasKeywordLimit(properties) || (properties \ "normalizer") != JNothing
-
-  private def hasKeywordLimit(properties: JValue): Boolean =
-    (properties \ "ignore_above") != JNothing
 
   /**
    * parse format in flint metadata

@@ -14,9 +14,6 @@ object FlintMetadataExtensions {
   // OpenSearch Mappings. https://opensearch.org/docs/latest/field-types/
   val OS_TYPE_KEY = "osType"
   val FIELDS_NAMES_KEY = "fields"
-  private val KEYWORD_EQUALITY_RESTRICTED_KEY = "keywordEqualityRestricted"
-  private val KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY = "keywordEqualityRestrictedSubfields"
-  private val KEYWORD_MAY_OMIT_VALUES_KEY = "keywordMayOmitValues"
 
   // OpenSearch field types. https://opensearch.org/docs/latest/field-types/supported-field-types/index/
   val TEXT_TYPE = "text"
@@ -55,20 +52,6 @@ object FlintMetadataExtensions {
         None
       }
     }
-
-    private[flint] def keywordEqualityRestricted: Boolean =
-      metadata.contains(KEYWORD_EQUALITY_RESTRICTED_KEY) &&
-        metadata.getBoolean(KEYWORD_EQUALITY_RESTRICTED_KEY)
-
-    private[flint] def keywordMayOmitValues: Boolean =
-      metadata.contains(KEYWORD_MAY_OMIT_VALUES_KEY) &&
-        metadata.getBoolean(KEYWORD_MAY_OMIT_VALUES_KEY)
-
-    private[flint] def keywordSubfieldForEquality: Option[String] =
-      keywordSubfield.filterNot { field =>
-        metadata.contains(KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY) &&
-        metadata.getStringArray(KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY).contains(field)
-      }
 
     def isHalfFloatField: Boolean =
       metadata.contains(OS_TYPE_KEY) && metadata.getString(OS_TYPE_KEY) == HALF_FLOAT_TYPE
@@ -111,18 +94,6 @@ object FlintMetadataExtensions {
       builder.putMetadata(FIELDS_NAMES_KEY, nestedBuilder.build())
       builder
     }
-
-    private[flint] def withRestrictedKeywordEquality(mayOmitValues: Boolean): Unit = {
-      builder.putBoolean(KEYWORD_EQUALITY_RESTRICTED_KEY, true)
-      if (mayOmitValues) {
-        builder.putBoolean(KEYWORD_MAY_OMIT_VALUES_KEY, true)
-      }
-    }
-
-    private[flint] def withRestrictedKeywordSubfields(fields: Seq[String]): Unit =
-      if (fields.nonEmpty) {
-        builder.putStringArray(KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY, fields.toArray)
-      }
 
     /**
      * Marks the field as a half_float field in OpenSearch metadata.
