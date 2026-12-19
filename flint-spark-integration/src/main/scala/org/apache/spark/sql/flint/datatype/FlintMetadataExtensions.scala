@@ -14,7 +14,9 @@ object FlintMetadataExtensions {
   // OpenSearch Mappings. https://opensearch.org/docs/latest/field-types/
   val OS_TYPE_KEY = "osType"
   val FIELDS_NAMES_KEY = "fields"
-  private val KEYWORD_IGNORE_ABOVE_KEY = "keywordIgnoreAbove"
+  private val KEYWORD_EQUALITY_RESTRICTED_KEY = "keywordEqualityRestricted"
+  private val KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY = "keywordEqualityRestrictedSubfields"
+  private val KEYWORD_MAY_OMIT_VALUES_KEY = "keywordMayOmitValues"
 
   // OpenSearch field types. https://opensearch.org/docs/latest/field-types/supported-field-types/index/
   val TEXT_TYPE = "text"
@@ -54,12 +56,18 @@ object FlintMetadataExtensions {
       }
     }
 
-    private[flint] def keywordIgnoreAbove(field: String): Option[Long] =
-      if (metadata.contains(KEYWORD_IGNORE_ABOVE_KEY)) {
-        val limits = metadata.getMetadata(KEYWORD_IGNORE_ABOVE_KEY)
-        if (limits.contains(field)) Some(limits.getLong(field)) else None
-      } else {
-        None
+    private[flint] def keywordEqualityRestricted: Boolean =
+      metadata.contains(KEYWORD_EQUALITY_RESTRICTED_KEY) &&
+        metadata.getBoolean(KEYWORD_EQUALITY_RESTRICTED_KEY)
+
+    private[flint] def keywordMayOmitValues: Boolean =
+      metadata.contains(KEYWORD_MAY_OMIT_VALUES_KEY) &&
+        metadata.getBoolean(KEYWORD_MAY_OMIT_VALUES_KEY)
+
+    private[flint] def keywordSubfieldForEquality: Option[String] =
+      keywordSubfield.filterNot { field =>
+        metadata.contains(KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY) &&
+        metadata.getStringArray(KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY).contains(field)
       }
 
     def isHalfFloatField: Boolean =
@@ -104,11 +112,16 @@ object FlintMetadataExtensions {
       builder
     }
 
-    private[flint] def withKeywordIgnoreAbove(limits: Seq[(String, Long)]): Unit =
-      if (limits.nonEmpty) {
-        val nestedBuilder = new MetadataBuilder()
-        limits.foreach { case (field, limit) => nestedBuilder.putLong(field, limit) }
-        builder.putMetadata(KEYWORD_IGNORE_ABOVE_KEY, nestedBuilder.build())
+    private[flint] def withRestrictedKeywordEquality(mayOmitValues: Boolean): Unit = {
+      builder.putBoolean(KEYWORD_EQUALITY_RESTRICTED_KEY, true)
+      if (mayOmitValues) {
+        builder.putBoolean(KEYWORD_MAY_OMIT_VALUES_KEY, true)
+      }
+    }
+
+    private[flint] def withRestrictedKeywordSubfields(fields: Seq[String]): Unit =
+      if (fields.nonEmpty) {
+        builder.putStringArray(KEYWORD_EQUALITY_RESTRICTED_SUBFIELDS_KEY, fields.toArray)
       }
 
     /**

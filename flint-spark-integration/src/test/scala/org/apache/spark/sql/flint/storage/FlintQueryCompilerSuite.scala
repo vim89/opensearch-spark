@@ -186,6 +186,9 @@ class FlintQueryCompilerSuite extends FlintSuite {
   private val boundedKeywordMapping =
     """{"properties":{"city":{"type":"text","fields":{"raw":{"type":"keyword","ignore_above":3}}}}}"""
 
+  private val unboundedKeywordMapping =
+    """{"properties":{"city":{"type":"text","fields":{"raw":{"type":"keyword"}}}}}"""
+
   test("decline text equality above the keyword subfield ignore_above limit") {
     val compiler = FlintQueryCompiler(FlintDataType.deserialize(boundedKeywordMapping))
     val supplementaryCharacters = new String(Character.toChars(0x1f600)) * 2
@@ -195,39 +198,54 @@ class FlintQueryCompilerSuite extends FlintSuite {
     assert(compiler.compileOpt(EqualTo("city", supplementaryCharacters).toV2).isEmpty)
   }
 
-  test("push text equality at the keyword subfield ignore_above limit") {
+  test("decline text equality at the current keyword limit because older values can be missing") {
     val compiler = FlintQueryCompiler(FlintDataType.deserialize(boundedKeywordMapping))
-    val atLimit = 0x00e9.toChar.toString * 3
 
-    assertResult(s"""{"term":{"city.raw":{"value":"$atLimit"}}}""")(
-      compiler.compile(EqualTo("city", atLimit).toV2))
+    assert(compiler.compileOpt(EqualTo("city", "BER").toV2).isEmpty)
+  }
+
+  test("decline equality on a normalized keyword subfield") {
+    val schema =
+      FlintDataType.deserialize("""{"properties":{"city":{"type":"text","fields":{"raw":{
+        |  "type":"keyword","normalizer":"fold_case"
+        |}}}}}""".stripMargin)
+    assert(FlintQueryCompiler(schema).compileOpt(EqualTo("city", "Berlin").toV2).isEmpty)
+  }
+
+  test("use the index mapping when a caller-supplied schema omits keyword restrictions") {
+    val logical = StructType(Seq(StructField("city", StringType)))
+    val physical = FlintDataType.deserialize(
+      """{"properties":{"city":{"type":"keyword","normalizer":"fold_case"}}}""")
+
+    val compiler = FlintQueryCompiler(logical, Seq(Some(physical)))
+    assert(compiler.compileOpt(EqualTo("city", "Berlin").toV2).isEmpty)
   }
 
   test("text equality needs the same eligible keyword subfield in every index") {
-    val schema = FlintDataType.deserialize(boundedKeywordMapping)
+    val schema = FlintDataType.deserialize(unboundedKeywordMapping)
     val otherSubfield =
-      FlintDataType.deserialize(boundedKeywordMapping.replace("\"raw\"", "\"exact\""))
+      FlintDataType.deserialize(unboundedKeywordMapping.replace("\"raw\"", "\"exact\""))
+    val restricted = FlintDataType.deserialize(boundedKeywordMapping)
     val otherFieldType = StructType(Seq(StructField("city", StringType)))
     val equal = EqualTo("city", "BER")
 
     val matching = FlintQueryCompiler(schema, Seq(Some(schema), Some(schema)))
     assert(matching.compileOpt(equal.toV2).nonEmpty)
 
-    Seq(None, Some(otherSubfield), Some(otherFieldType), Some(StructType(Nil))).foreach {
-      otherIndex =>
+    Seq(None, Some(otherSubfield), Some(otherFieldType), Some(restricted), Some(StructType(Nil)))
+      .foreach { otherIndex =>
         val compiler = FlintQueryCompiler(schema, Seq(Some(schema), otherIndex))
         assert(compiler.compileOpt(equal.toV2).isEmpty)
         assert(compiler.compileOpt(Not(equal).toV2).isEmpty)
-    }
+      }
   }
 
   test("apply the keyword subfield limit to text inside an object") {
     val schema = FlintDataType.deserialize("""{"properties":{"address":{"properties":{
-        |  "city":{"type":"text","fields":{"raw":{"type":"keyword","ignore_above":3}}}
+        |  "city":{"type":"text","fields":{"raw":{"type":"keyword"}}}
         |}}}}""".stripMargin)
     val compiler = FlintQueryCompiler(schema)
 
-    assert(compiler.compileOpt(EqualTo("address.city", "Berlin").toV2).isEmpty)
     assertResult("""{"term":{"address.city.raw":{"value":"BER"}}}""")(
       compiler.compile(EqualTo("address.city", "BER").toV2))
   }

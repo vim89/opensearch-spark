@@ -7,6 +7,9 @@ package org.apache.spark
 
 import java.sql.{Date, Timestamp}
 
+import org.opensearch.client.RequestOptions
+import org.opensearch.client.indices.PutMappingRequest
+import org.opensearch.common.xcontent.XContentType
 import org.opensearch.flint.OpenSearchSuite
 
 import org.apache.spark.sql.{DataFrame, ExplainSuiteHelper, QueryTest, Row}
@@ -129,6 +132,7 @@ class FlintDataSourceV2ITSuite
     val mappings =
       """{
         |  "properties": {
+        |    "keyword_city": { "type": "keyword", "ignore_above": 3 },
         |    "city": {
         |      "type": "text",
         |      "fields": {
@@ -138,19 +142,78 @@ class FlintDataSourceV2ITSuite
         |  }
         |}""".stripMargin
     withIndexName(indexName) {
-      val docs = Seq("""{"city":"Berlin"}""", """{"city":"BER"}""")
+      val docs = Seq(
+        """{"city":"Berlin","keyword_city":"Berlin"}""",
+        """{"city":"BER","keyword_city":"BER"}""")
       index(indexName, oneNodeSetting, mappings, docs)
       val df = spark.read.format("flint").options(openSearchOptions).load(indexName)
 
-      val aboveLimit = df.filter($"city" === "Berlin")
+      val aboveLimit = df.filter($"city" === "Berlin").select("city")
       checkAnswer(aboveLimit, Row("Berlin"))
       checkFiltersRemoved(aboveLimit, removed = false)
       checkPushedInfo(aboveLimit, "PushedPredicates: [city IS NOT NULL]")
 
-      val atLimit = df.filter($"city" === "BER")
+      val atLimit = df.filter($"city" === "BER").select("city")
       checkAnswer(atLimit, Row("BER"))
-      checkFiltersRemoved(atLimit)
-      checkPushedInfo(atLimit, "PushedPredicates: [city IS NOT NULL, city = 'BER']")
+      checkFiltersRemoved(atLimit, removed = false)
+
+      val raisedLimit = mappings.replace("\"ignore_above\": 3", "\"ignore_above\": 6")
+      openSearchClient
+        .indices()
+        .putMapping(
+          new PutMappingRequest(indexName).source(raisedLimit, XContentType.JSON),
+          RequestOptions.DEFAULT)
+      val afterMappingChange = spark.read
+        .format("flint")
+        .options(openSearchOptions)
+        .load(indexName)
+        .filter($"city" === "Berlin")
+        .select("city")
+      checkAnswer(afterMappingChange, Row("Berlin"))
+      checkFiltersRemoved(afterMappingChange, removed = false)
+
+      val directKeyword = df.filter($"keyword_city" === "Berlin").select("keyword_city")
+      checkAnswer(directKeyword, Row("Berlin"))
+      checkPushedInfo(directKeyword, "PushedPredicates: []")
+    }
+  }
+
+  test("keep equality on normalized keyword fields in Spark") {
+    val indexName = "normalized-keyword-equality"
+    val settings =
+      """{
+        |  "number_of_shards": 1,
+        |  "number_of_replicas": 0,
+        |  "analysis": {
+        |    "normalizer": { "fold_case": { "type": "custom", "filter": ["lowercase"] } }
+        |  }
+        |}""".stripMargin
+    val mappings =
+      """{
+        |  "properties": {
+        |    "city": {
+        |      "type": "text",
+        |      "fields": { "raw": { "type": "keyword", "normalizer": "fold_case" } }
+        |    },
+        |    "keyword_city": { "type": "keyword", "normalizer": "fold_case" }
+        |  }
+        |}""".stripMargin
+
+    withIndexName(indexName) {
+      index(
+        indexName,
+        settings,
+        mappings,
+        Seq(
+          """{"city":"Berlin","keyword_city":"Berlin"}""",
+          """{"city":"berlin","keyword_city":"berlin"}"""))
+      val df = spark.read.format("flint").options(openSearchOptions).load(indexName)
+
+      Seq("city", "keyword_city").foreach { field =>
+        val filtered = df.filter(col(field) === "Berlin").select(field)
+        checkAnswer(filtered, Row("Berlin"))
+        checkFiltersRemoved(filtered, removed = false)
+      }
     }
   }
 
@@ -161,6 +224,10 @@ class FlintDataSourceV2ITSuite
       s"""{
          |  "properties": {
          |    "id": { "type": "integer" },
+         |    "region": {
+         |      "type": "text",
+         |      "fields": { "raw": { "type": "keyword" } }
+         |    },
          |    "city": {
          |      "type": "text",
          |      "fields": {
@@ -175,12 +242,12 @@ class FlintDataSourceV2ITSuite
         wideIndex,
         oneNodeSetting,
         mappings(6),
-        Seq("""{"id":1,"city":"Berlin"}""", """{"id":3,"city":"BER"}"""))
+        Seq("""{"id":1,"city":"Berlin"}""", """{"id":3,"city":"BER","region":"EU"}"""))
       index(
         narrowIndex,
         oneNodeSetting,
         mappings(3),
-        Seq("""{"id":2,"city":"Berlin"}""", """{"id":4,"city":"BER"}"""))
+        Seq("""{"id":2,"city":"Berlin"}""", """{"id":4,"city":"BER","region":"EU"}"""))
       val df = spark.read.format("flint").options(openSearchOptions).load("text-keyword-limits-*")
 
       val aboveOneLimit = df.filter($"city" === "Berlin").select("id")
@@ -188,10 +255,10 @@ class FlintDataSourceV2ITSuite
       checkFiltersRemoved(aboveOneLimit, removed = false)
       checkPushedInfo(aboveOneLimit, "PushedPredicates: [city IS NOT NULL]")
 
-      val withinBothLimits = df.filter($"city" === "BER").select("id")
-      checkAnswer(withinBothLimits, Seq(Row(3), Row(4)))
-      checkFiltersRemoved(withinBothLimits)
-      checkPushedInfo(withinBothLimits, "PushedPredicates: [city IS NOT NULL, city = 'BER']")
+      val unrestricted = df.filter($"region" === "EU").select("id")
+      checkAnswer(unrestricted, Seq(Row(3), Row(4)))
+      checkFiltersRemoved(unrestricted)
+      checkPushedInfo(unrestricted, "PushedPredicates: [region IS NOT NULL, region = 'EU']")
 
       val disjunction = df.filter($"id" === 3 || $"city" === "Berlin").select("id")
       checkAnswer(disjunction, Seq(Row(1), Row(2), Row(3)))

@@ -28,14 +28,9 @@ case class FlintScanBuilder(
   private var pushedPredicate = Array.empty[Predicate]
 
   private lazy val queryCompiler = {
-    val indexSchemas =
-      if (tables.size > 1) {
-        tables.iterator.map { table =>
-          Try(FlintDataType.deserialize(table.schema().asJson())).toOption
-        }.toVector
-      } else {
-        Vector.empty
-      }
+    val indexSchemas = tables.iterator.map { table =>
+      Try(FlintDataType.deserialize(table.schema().asJson())).toOption
+    }.toVector
     FlintQueryCompiler(schema, indexSchemas)
   }
 

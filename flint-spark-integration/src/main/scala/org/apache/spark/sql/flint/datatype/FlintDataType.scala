@@ -6,7 +6,7 @@
 package org.apache.spark.sql.flint.datatype
 
 import org.json4s.{Formats, JField, JValue, NoTypeHints}
-import org.json4s.JsonAST.{JInt, JNothing, JObject, JString}
+import org.json4s.JsonAST.{JNothing, JObject, JString}
 import org.json4s.JsonAST.JBool.True
 import org.json4s.jackson.JsonMethods
 import org.json4s.native.Serialization
@@ -83,7 +83,12 @@ object FlintDataType {
       case JString("boolean") => BooleanType
 
       // Keywords
-      case JString("keyword") => StringType
+      case JString(KEYWORD_TYPE) =>
+        if (restrictKeywordEquality(fieldProperties)) {
+          metadataBuilder.withRestrictedKeywordEquality(mayOmitValues =
+            hasKeywordLimit(fieldProperties))
+        }
+        StringType
 
       // Numbers
       case JString("long") => LongType
@@ -110,14 +115,13 @@ object FlintDataType {
             metadataBuilder.withMultiFields(fields.obj.map { case (name, props) =>
               (s"$fieldName.$name", (props \ "type").extract[String])
             }.toMap)
-            val keywordLimits = fields.obj.flatMap { case (name, props) =>
-              (props \ "type", props \ "ignore_above") match {
-                case (JString(KEYWORD_TYPE), JInt(limit)) =>
-                  Some(s"$fieldName.$name" -> limit.longValue)
-                case _ => None
-              }
+            val restrictedSubfields = fields.obj.collect {
+              case (name, props)
+                  if (props \ "type") == JString(KEYWORD_TYPE) && restrictKeywordEquality(
+                    props) =>
+                s"$fieldName.$name"
             }
-            metadataBuilder.withKeywordIgnoreAbove(keywordLimits)
+            metadataBuilder.withRestrictedKeywordSubfields(restrictedSubfields)
             StringType
           case _ => StringType
         }
@@ -146,6 +150,13 @@ object FlintDataType {
       case _ => true
     }
   }
+
+  // A normalizer changes equality and the current limit cannot prove how older values were indexed.
+  private def restrictKeywordEquality(properties: JValue): Boolean =
+    hasKeywordLimit(properties) || (properties \ "normalizer") != JNothing
+
+  private def hasKeywordLimit(properties: JValue): Boolean =
+    (properties \ "ignore_above") != JNothing
 
   /**
    * parse format in flint metadata

@@ -12,11 +12,10 @@ import org.apache.spark.sql.catalyst.util.{DateTimeUtils, TimestampFormatter}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.parseColumnPath
 import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, LiteralValue}
 import org.apache.spark.sql.connector.expressions.filter.{And, Predicate}
-import org.apache.spark.sql.flint.datatype.FlintDataType.STRICT_DATE_OPTIONAL_TIME_FORMATTER_WITH_NANOS
+import org.apache.spark.sql.flint.datatype.FlintDataType.{METADATA_ALIAS_PATH_NAME, STRICT_DATE_OPTIONAL_TIME_FORMATTER_WITH_NANOS}
 import org.apache.spark.sql.flint.datatype.FlintMetadataExtensions.MetadataExtension
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Todo. find the right package.
@@ -89,13 +88,15 @@ case class FlintQueryCompiler(
    */
   def visitPredicate(p: Predicate): Option[String] = p.name() match {
     case "IS_NULL" =>
-      compileOpt(p.children()(0)).map { field =>
-        s"""{"bool":{"must_not":{"exists":{"field":"$field"}}}}"""
-      }
+      for {
+        field <- compileOpt(p.children()(0))
+        if supportsNullCheck(field)
+      } yield s"""{"bool":{"must_not":{"exists":{"field":"$field"}}}}"""
     case "IS_NOT_NULL" =>
-      compileOpt(p.children()(0)).map { field =>
-        s"""{"exists":{"field":"$field"}}"""
-      }
+      for {
+        field <- compileOpt(p.children()(0))
+        if supportsNullCheck(field)
+      } yield s"""{"exists":{"field":"$field"}}"""
     case "AND" =>
       for {
         left <- compileOpt(p.children()(0))
@@ -114,8 +115,11 @@ case class FlintQueryCompiler(
       for {
         field <- compileOpt(p.children()(0))
         literal = p.children()(1)
-        termField <-
-          if (isTextField(field)) keywordSubfieldForEquality(field, literal) else Some(field)
+        termField <- literal match {
+          case LiteralValue(_, StringType) => stringFieldForEquality(field)
+          case _ if isTextField(field) => None
+          case _ => Some(field)
+        }
         value <- compileOpt(literal)
       } yield s"""{"term":{"$termField":{"value":$value}}}"""
     case ">" =>
@@ -214,35 +218,36 @@ case class FlintQueryCompiler(
   }
 
   /** The reader sends the same term query to every index in the scan. */
-  private def keywordSubfieldForEquality(
-      attribute: String,
-      literal: Expression): Option[String] = {
+  private def stringFieldForEquality(attribute: String): Option[String] = {
     val path = parseColumnPath(attribute)
-    eligibleKeywordSubfield(schema, path, literal).filter { field =>
+    eligibleKeywordField(schema, path).filter { field =>
       indexSchemas.forall(_.exists { indexSchema =>
-        eligibleKeywordSubfield(indexSchema, path, literal).contains(field)
+        eligibleKeywordField(indexSchema, path).contains(field)
       })
     }
   }
 
-  private def eligibleKeywordSubfield(
-      indexSchema: StructType,
-      path: Seq[String],
-      literal: Expression): Option[String] = {
+  private def eligibleKeywordField(indexSchema: StructType, path: Seq[String]): Option[String] = {
     indexSchema.findNestedField(path) match {
-      case Some((parents, StructField(_, StringType, _, metadata))) =>
-        metadata.keywordSubfield
-          .filter { field =>
-            metadata.keywordIgnoreAbove(field).forall { limit =>
-              literal match {
-                // OpenSearch counts UTF-16 code units before indexing a keyword.
-                case LiteralValue(value: UTF8String, StringType) => value.toString.length <= limit
-                case _ => false
-              }
-            }
-          }
-          .map(field => (parents :+ field).mkString("."))
+      case Some((parents, StructField(name, StringType, _, metadata)))
+          if !metadata.contains(METADATA_ALIAS_PATH_NAME) =>
+        val field =
+          if (metadata.isTextField) metadata.keywordSubfieldForEquality
+          else if (metadata.keywordEqualityRestricted) None
+          else Some(name)
+        field.map(name => (parents :+ name).mkString("."))
       case _ => None
     }
+  }
+
+  // An OpenSearch exists query sees indexed values, while Spark tests the source value.
+  private def supportsNullCheck(attribute: String): Boolean = {
+    val path = parseColumnPath(attribute)
+    def indexesSourceValues(indexSchema: StructType): Boolean =
+      indexSchema.findNestedField(path).forall { case (_, field) =>
+        !field.metadata.keywordMayOmitValues && !field.metadata.contains(METADATA_ALIAS_PATH_NAME)
+      }
+
+    indexesSourceValues(schema) && indexSchemas.forall(_.exists(indexesSourceValues))
   }
 }
